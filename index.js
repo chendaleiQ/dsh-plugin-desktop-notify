@@ -37,7 +37,8 @@ const DEFAULTS = {
   soundFile: "/System/Library/Sounds/Glass.aiff",
   titleTurnEnd: "DSH 任务完成",
   titleApproval: "DSH 需要你确认",
-  notifyOnTurnEndKinds: ["completed", "aborted", "error", "blocked", "max-tokens"],
+  titleError: "DSH 任务执行失败",
+  notifyOnTurnEndKinds: ["completed", "aborted", "error", "blocked", "max-tokens", "interrupted", "forked"],
   maxBodyChars: 140,
   logPath: "~/.dsh/desktop-notify.log",
   maxTrackedSessions: 64,
@@ -59,6 +60,8 @@ const TURN_END_BODIES = {
   aborted: () => "本轮已中止",
   blocked: () => "本轮被拦截",
   "max-tokens": () => "输出达到上限，本轮结束",
+  interrupted: () => "本轮被中断",
+  forked: () => "本轮已创建分支",
 }
 
 /** The URL path tools post to, and the paths the renderer drains and asks. */
@@ -152,39 +155,17 @@ function mountInterface(ctx, config, state) {
       const header = request?.headers?.["x-dsh-notify-token"]
       return typeof header === "string" ? header : undefined
     }
-    const connectionOf = () => {
-      try {
-        return hostCtx.get?.("connection")
-      } catch {
-        return undefined
-      }
-    }
-
-    /**
-     * Answer a caller that may not use this interface; false when it may.
-     * `external` routes demand the endpoint token; renderer routes accept the
-     * Host's own admission (its login cookie) or the token.
-     */
-    const rejected = (request, response, external) => {
-      if (tokenOf(request) === token) return false
-      if (external) {
-        answer(response, 401, { ok: false, error: "a token is required; post to the URL in ~/.dsh/desktop-notify.endpoint" })
-        return true
-      }
-      const connection = connectionOf()
-      let status
-      try {
-        status = typeof connection?.requestRejection === "function" ? connection.requestRejection(request) : undefined
-      } catch {
-        status = undefined
-      }
-      if (status === undefined) return false
-      answer(response, status, { ok: false, error: "unauthorized" })
-      return true
-    }
+    // The external token route is anonymous only for the exact secret URL; the
+    // WebServer still applies Connection's source checks before this handler.
+    const tokenAuth = (request) => tokenOf(request) === token ? "anonymous" : "deny"
 
     const post = async (request, response) => {
-      if (rejected(request, response, true)) return
+      // Keep a handler-level check as defense in depth if a test or alternate
+      // transport invokes the handler without running WebServer admission.
+      if (tokenOf(request) !== token) {
+        answer(response, 401, { ok: false, error: "a token is required; post to the URL in ~/.dsh/desktop-notify.endpoint" })
+        return
+      }
       if (request.method === "OPTIONS") {
         answer(response, 204, {})
         return
@@ -217,7 +198,6 @@ function mountInterface(ctx, config, state) {
     }
 
     const pending = (request, response) => {
-      if (rejected(request, response, false)) return
       if (request.method !== "GET") {
         answer(response, 405, { ok: false, error: "use GET" })
         return
@@ -227,30 +207,33 @@ function mountInterface(ctx, config, state) {
     }
 
     const turn = (request, response) => {
-      if (rejected(request, response, false)) return
       if (request.method !== "GET") {
         answer(response, 405, { ok: false, error: "use GET" })
         return
       }
       const sessionId = urlOf(request)?.searchParams.get("sessionId") ?? ""
       const entry = state.lastTurnEnds.get(sessionId)
-      answer(response, 200, entry === undefined ? {} : { kind: entry.kind, at: entry.at })
+      answer(response, 200, entry === undefined ? {} : {
+        kind: entry.kind,
+        at: entry.at,
+        ...(typeof entry.error === "string" ? { error: entry.error } : {}),
+      })
     }
 
     let disposers
     try {
       disposers = [
-        server.register({ kind: "exact", path: API_REQUEST_PATH, handler: (request, response) => {
+        server.register({ kind: "exact", path: API_REQUEST_PATH, auth: tokenAuth, handler: (request, response) => {
           void post(request, response).catch(() => answer(response, 500, { ok: false }))
         } }),
-        server.register({ kind: "exact", path: API_PENDING_PATH, handler: (request, response) => {
+        server.register({ kind: "exact", path: API_PENDING_PATH, auth: "required", handler: (request, response) => {
           try {
             pending(request, response)
           } catch {
             answer(response, 500, [])
           }
         } }),
-        server.register({ kind: "exact", path: API_TURN_PATH, handler: (request, response) => {
+        server.register({ kind: "exact", path: API_TURN_PATH, auth: "required", handler: (request, response) => {
           try {
             turn(request, response)
           } catch {
@@ -276,7 +259,7 @@ function mountInterface(ctx, config, state) {
     if (endpointPath !== "" && origin !== undefined) {
       void mkdir(dirname(endpointPath), { recursive: true })
         .then(() => writeFile(endpointPath, `${origin}${API_REQUEST_PATH}?token=${token}\n`, "utf8"))
-        .then(() => noteToLog(config.logPath, `interface: ${origin}${API_REQUEST_PATH}`))
+        .then(() => noteToLog(config.logPath, `interface: ${origin}${API_REQUEST_PATH}?token=[redacted]`))
         .catch((error) => noteToLog(config.logPath, `interface: cannot write the endpoint file: ${String(error)}`))
     } else {
       void noteToLog(config.logPath, "interface: routes registered but the address is unknown")
@@ -425,19 +408,21 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * Keep the real reason of the last turn. The renderer's session status only
-   * carries `running` / `completionUnread`, so without this every ending —
-   * blocked, max-tokens, aborted — would be announced as "completed".
+   * Keep the real reason of the last turn. The renderer asks for it to
+   * distinguish success, failure, interruption, and other non-success endings.
    */
   function rememberTurnEnd(session, event) {
     if (event?.type !== "turn/end") return
     const sessionId = session?.id
     if (typeof sessionId !== "string" || sessionId === "") return
-    state.lastTurnEnds.delete(sessionId)
-    state.lastTurnEnds.set(sessionId, {
-      kind: event?.data?.reason?.kind ?? "completed",
+    const reason = event?.data?.reason
+    const entry = {
+      kind: reason?.kind ?? "completed",
       at: new Date().toISOString(),
-    })
+    }
+    if (entry.kind === "error" && typeof reason?.error?.message === "string") entry.error = reason.error.message
+    state.lastTurnEnds.delete(sessionId)
+    state.lastTurnEnds.set(sessionId, entry)
     while (state.lastTurnEnds.size > Math.max(1, config.maxTrackedSessions)) {
       const oldest = state.lastTurnEnds.keys().next()
       if (oldest.done === true) break
@@ -466,7 +451,7 @@ export function apply(ctx, rawConfig) {
         await writeLog(`skip kind=${kind} reason=focused app=${app} session=${sessionId} body=${body}`)
         return
       }
-      const title = kind === "approval" ? config.titleApproval : config.titleTurnEnd
+      const title = kind === "approval" ? config.titleApproval : kind === "turn-end:error" ? config.titleError : config.titleTurnEnd
       const subtitle = subtitleOf(session)
       if (process.platform === "darwin" && !config.dryRun) {
         runDetached("/usr/bin/osascript", ["-e", APPLESCRIPT, body, title, subtitle])

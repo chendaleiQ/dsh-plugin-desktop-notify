@@ -85,7 +85,7 @@ assert.equal(routes.has("/desktop-notify/request"), true, "the POST route is reg
 assert.equal(routes.has("/desktop-notify/pending"), true, "the drain route is registered")
 assert.equal(routes.has("/desktop-notify/turn"), true, "the turn-kind route is registered")
 
-function call(path, method, payload, token) {
+function call(path, method, payload, token, authenticated = false) {
   const [routePath, query] = path.split("?")
   const search = new URLSearchParams(query ?? "")
   if (token !== undefined) search.set("token", token)
@@ -105,7 +105,16 @@ function call(path, method, payload, token) {
       this.body = body
     },
   }
-  routes.get(routePath).handler(req, res)
+  const route = routes.get(routePath)
+  const policy = typeof route.auth === "function"
+    ? route.auth({ url: new URL(req.url, "http://127.0.0.1:4567"), method, headers: req.headers, transport: "http" })
+    : route.auth ?? "required"
+  if (policy === "deny" || (policy === "required" && !authenticated)) {
+    res.writeHead(policy === "deny" ? 403 : 401)
+    res.end(JSON.stringify({ ok: false, error: "unauthorized" }))
+    return res
+  }
+  route.handler(req, res, authenticated ? { principal: { kind: "owner" } } : undefined)
   if (payload !== undefined) {
     queueMicrotask(() => {
       req.emit("data", Buffer.from(JSON.stringify(payload)))
@@ -118,22 +127,28 @@ function call(path, method, payload, token) {
 const endpoint = readFileSync(endpointFile, "utf8").trim()
 assert.ok(endpoint.startsWith("http://127.0.0.1:4567/desktop-notify/request?token="), `the endpoint carries the address and a token: ${endpoint}`)
 const token = new URL(endpoint).searchParams.get("token")
+const tokenRequest = { url: new URL(endpoint), method: "POST", headers: {}, transport: "http" }
+const noTokenRequest = { url: new URL("/desktop-notify/request", "http://127.0.0.1:4567"), method: "POST", headers: {}, transport: "http" }
+assert.equal(routes.get("/desktop-notify/request").auth(tokenRequest), "anonymous", "a valid token selects the anonymous policy")
+assert.equal(routes.get("/desktop-notify/request").auth(noTokenRequest), "deny", "missing tokens are denied before the handler")
+assert.equal(routes.get("/desktop-notify/pending").auth, "required", "the renderer-only drain route stays authenticated")
+assert.equal(routes.get("/desktop-notify/turn").auth, "required", "the renderer-only turn route stays authenticated")
 
 const unauthorized = call("/desktop-notify/request", "POST", { title: "x", body: "y" })
 await sleep(80)
-assert.equal(unauthorized.status, 401, "a request without the token is refused")
+assert.equal(unauthorized.status, 403, "a request without the token is denied at WebServer admission")
 
 const accepted = call("/desktop-notify/request", "POST", { title: "neo 需要你", body: "有一个接管请求" }, token)
 await sleep(80)
 assert.equal(accepted.status, 202, "a valid request is accepted")
 
-const drained = call("/desktop-notify/pending", "GET")
+const drained = call("/desktop-notify/pending", "GET", undefined, undefined, true)
 const items = JSON.parse(drained.body)
 assert.equal(items.length, 1)
 assert.equal(items[0].title, "neo 需要你")
 assert.equal(items[0].body, "有一个接管请求")
 
-const empty = call("/desktop-notify/pending", "GET")
+const empty = call("/desktop-notify/pending", "GET", undefined, undefined, true)
 assert.deepEqual(JSON.parse(empty.body), [], "draining empties the queue")
 
 const rejected = call("/desktop-notify/request", "POST", { body: "" }, token)
@@ -141,8 +156,16 @@ await sleep(80)
 assert.equal(rejected.status, 400, "an empty request is refused")
 
 emit("session/event", main, { type: "turn/end", data: { turn: 4, reason: { kind: "aborted" } } })
-const turn = call("/desktop-notify/turn?sessionId=session-main", "GET")
+const turn = call("/desktop-notify/turn?sessionId=session-main", "GET", undefined, undefined, true)
 assert.equal(JSON.parse(turn.body).kind, "aborted", `the renderer can ask how the last turn ended: ${turn.body}`)
+
+emit("session/event", main, {
+  type: "turn/end",
+  data: { turn: 5, reason: { kind: "error", error: { message: "rate limited", code: "RATE_LIMITED" } } },
+})
+const turnError = call("/desktop-notify/turn?sessionId=session-main", "GET", undefined, undefined, true)
+assert.equal(JSON.parse(turnError.body).kind, "error", `the renderer receives the durable failure kind: ${turnError.body}`)
+assert.equal(JSON.parse(turnError.body).error, "rate limited", `the renderer receives the failure summary: ${turnError.body}`)
 
 // ---- the interface waits for a web server that activates later -------------
 {

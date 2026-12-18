@@ -44,6 +44,7 @@ function createWorld({ preferences } = {}) {
   let workspaceItems = []
   let focused = true
   let visible = true
+  const turnEnds = new Map()
 
   class FakeNotification {
     static permission = "granted"
@@ -73,6 +74,18 @@ function createWorld({ preferences } = {}) {
 
   const sandbox = {
     console,
+    fetch: async (input) => {
+      const url = new URL(String(input), "http://dsh-test.invalid")
+      if (url.pathname === "/desktop-notify/turn") {
+        const sessionId = url.searchParams.get("sessionId")
+        return {
+          ok: true,
+          json: async () => (turnEnds.has(sessionId) ? turnEnds.get(sessionId) : { kind: "completed" }),
+        }
+      }
+      if (url.pathname === "/desktop-notify/pending") return { ok: true, json: async () => [] }
+      return { ok: false, json: async () => ({}) }
+    },
     setInterval,
     clearInterval,
     setTimeout,
@@ -221,6 +234,8 @@ function createWorld({ preferences } = {}) {
     },
     latestBadge: () => badgeWrites.at(-1),
     diagnostics: () => sandbox.window.__DSH_DESKTOP_NOTIFY__,
+    clientInject: plugin.inject,
+    setTurnEnd: (sessionId, turnEnd) => turnEnds.set(sessionId, turnEnd),
     orderWrites: () => orderWrites,
     setWorkspaces: (items) => {
       workspaceItems = items
@@ -243,6 +258,7 @@ console.log("client-half harness")
   check("startup clears any stale Dock badge exactly once", world.badgeWrites.length === 1 && world.latestBadge() === 0)
 
   world.setState(new Map([["s1", { running: false, completionUnread: true }]]))
+  await world.settle(10)
   check("finished background session posts one banner", world.notifications.length === 1, `got ${world.notifications.length}`)
   check("banner carries the session title", world.notifications[0]?.options?.body?.includes("修桌面通知插件") === true)
   check("banner title reads like the product", world.notifications[0]?.title === "任务已完成", world.notifications[0]?.title)
@@ -276,6 +292,7 @@ console.log("client-half harness")
   world.setState(new Map([["s1", { running: true }]]), viewed("s1", "被盯着跑的会话"))
   world.setFocus(false, false)
   world.setState(new Map([["s1", { running: false, completionUnread: false }]]))
+  await world.settle(10)
   check("finished while the window is in the background posts a banner", world.notifications.length === 1, `got ${world.notifications.length}`)
   check("it also leaves the badge", world.latestBadge() === 1, String(world.latestBadge()))
 
@@ -295,6 +312,7 @@ console.log("client-half harness")
   const chatting = createWorld({ preferences: { notifyViewed: true } })
   chatting.setState(new Map([["s1", { running: true }]]), viewed("s1", "盯着的会话"))
   chatting.setState(new Map([["s1", { running: false }]]))
+  await chatting.settle(10)
   check("notifyViewed:true posts the watching banner", chatting.notifications.length === 1)
   check("notifyViewed:true still leaves no badge", chatting.latestBadge() === 0, String(chatting.latestBadge()))
 }
@@ -363,6 +381,7 @@ console.log("client-half harness")
   world.setLanguage("en-US")
   world.setState(new Map([["s1", { running: true }]]), user("s1", "Fix the notifier"))
   world.setState(new Map([["s1", { running: false }]]))
+  await world.settle(10)
   check("english completion title follows <html lang>", world.notifications[0]?.title === "Task completed", world.notifications[0]?.title)
   check("english body names the session", world.notifications[0]?.options?.body?.includes("Fix the notifier") === true, world.notifications[0]?.options?.body)
   check("english body reports the duration", /completed in/iu.test(world.notifications[0]?.options?.body ?? ""), world.notifications[0]?.options?.body)
@@ -378,6 +397,7 @@ console.log("client-half harness")
   const noBadge = createWorld({ preferences: { badge: false } })
   noBadge.setState(new Map([["s5", { running: true }]]), user("s5", "无徽标"))
   noBadge.setState(new Map([["s5", { running: false, completionUnread: true }]]))
+  await noBadge.settle(10)
   check("badge:false still notifies", noBadge.notifications.length === 1)
   check("badge:false never writes a number", noBadge.latestBadge() === 0, String(noBadge.latestBadge()))
 }
@@ -396,6 +416,7 @@ console.log("client-half harness")
   check("a reload still restores the badge", world.latestBadge() === 2, String(world.latestBadge()))
 
   world.setState(new Map([["u1", { completionUnread: true }], ["u2", { running: false, completionUnread: true }]]))
+  await world.settle(10)
   check("the next real edge still posts a banner", world.notifications.length === 1, `got ${world.notifications.length}`)
 }
 
@@ -461,6 +482,57 @@ console.log("client-half harness")
   const world = createWorld()
   const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8"))
   check("client VERSION matches package.json", world.diagnostics()?.version === pkg.version, `${world.diagnostics()?.version} vs ${pkg.version}`)
+  check(
+    "package manifest includes the current Session status provider",
+    pkg.dsh.client.inject.includes("@deepseek-ai/dsh-client-ui-session-status"),
+  )
+  check(
+    "renderer declares the nested Session status service",
+    world.clientInject.includes("uiSession.sessionStatus"),
+  )
+  check(
+    "engine range names the locally tested and latest DSH releases",
+    pkg.engines?.dsh === "0.3.0-rc.3 || 0.3.0-rc.4",
+  )
+}
+
+// 15. Durable turn endings keep errors and other non-success outcomes distinct.
+{
+  const failed = createWorld()
+  failed.setTurnEnd("durable-error", { kind: "error", error: "rate limited" })
+  failed.setState(new Map([["durable-error", { running: true }]]), user("durable-error", "后台任务"))
+  failed.setState(new Map([["durable-error", { running: false, completionUnread: true, completionFailed: true }]]))
+  await failed.settle(10)
+  check("durable turn errors use the failure title", failed.notifications[0]?.title === "任务执行失败", failed.notifications[0]?.title)
+  check("durable turn errors preserve the failure message", failed.notifications[0]?.options?.body?.includes("rate limited") === true)
+
+  const failedStatus = createWorld()
+  failedStatus.setTurnEnd("failed-status", { kind: "completed" })
+  failedStatus.setState(new Map([["failed-status", { running: true }]]), user("failed-status", "失败状态优先"))
+  failedStatus.setState(new Map([["failed-status", { running: false, completionUnread: true, completionFailed: true }]]))
+  await failedStatus.settle(10)
+  check("the Host failure status cannot be overridden by a stale success lookup", failedStatus.notifications[0]?.title === "任务执行失败", failedStatus.notifications[0]?.title)
+
+  const interrupted = createWorld()
+  interrupted.setTurnEnd("interrupted", { kind: "interrupted" })
+  interrupted.setState(new Map([["interrupted", { running: true }]]), user("interrupted", "中断任务"))
+  interrupted.setState(new Map([["interrupted", { running: false, completionUnread: true }]]))
+  await interrupted.settle(10)
+  check("interrupted turns are not called completed", interrupted.notifications[0]?.title === "任务被中断", interrupted.notifications[0]?.title)
+
+  const forked = createWorld()
+  forked.setTurnEnd("forked", { kind: "forked" })
+  forked.setState(new Map([["forked", { running: true }]]), user("forked", "分支任务"))
+  forked.setState(new Map([["forked", { running: false, completionUnread: true }]]))
+  await forked.settle(10)
+  check("forked turns are not called completed", forked.notifications[0]?.title === "任务已分支", forked.notifications[0]?.title)
+
+  const unknown = createWorld()
+  unknown.setTurnEnd("unknown", { kind: "future-kind" })
+  unknown.setState(new Map([["unknown", { running: true }]]), user("unknown", "未知结果"))
+  unknown.setState(new Map([["unknown", { running: false, completionUnread: true }]]))
+  await unknown.settle(10)
+  check("unknown turn outcomes use a neutral ended title", unknown.notifications[0]?.title === "任务已结束", unknown.notifications[0]?.title)
 }
 
 if (failures.length > 0) {

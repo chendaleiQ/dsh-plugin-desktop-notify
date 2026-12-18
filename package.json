@@ -1,6 +1,7 @@
 {
   "name": "dsh-plugin-desktop-notify",
   "version": "0.6.5",
+  "engines": { "dsh": "0.3.0-rc.3 || 0.3.0-rc.4" },
   "type": "module",
   "description": "Desktop notifications and a Dock/taskbar badge for DeepSeek Harness: a finished turn, a pending approval or question, and a failure, with click-through back to the session",
   "license": "MIT",
@@ -32,6 +33,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-api-session-controller",
         "@deepseek-ai/dsh-client-ui-session"
       ]
